@@ -24,7 +24,7 @@ import numpy as np
 import pandas as pd
 
 MAIN_RE = re.compile(r"^(?:600|601|603|605|000|001|002|003)\d{3}$")
-HOSTS = ("https://web.ifzq.gtimg.cn", "https://web.sqt.gtimg.cn")
+TENCENT_HOST = "https://web.ifzq.gtimg.cn"
 _LOCK = Lock()
 _NEXT_REQ = 0.0
 
@@ -54,20 +54,21 @@ ALL_TARGET_ETFS = {**DOMESTIC_EQUITY_ETFS, **OVERSEAS_CORE_ETFS}
 
 def _fetch_tencent(endpoint: str, params: str) -> dict:
     global _NEXT_REQ
-    for attempt in range(2):
+    for attempt in range(3):
         with _LOCK:
             sleep(max(0.0, _NEXT_REQ - monotonic()))
             _NEXT_REQ = monotonic() + 0.08
         try:
-            url = f"{HOSTS[attempt]}/appstock/app/{endpoint}/get?" + urlencode({"param": params})
-            with urlopen(Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=10) as resp:
+            url = f"{TENCENT_HOST}/appstock/app/{endpoint}/get?" + urlencode({"param": params})
+            with urlopen(Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=12) as resp:
                 res = json.load(resp)
             if not res.get("data"):
                 raise ValueError("empty response")
             return res
         except (OSError, ValueError):
-            if attempt == 1:
+            if attempt == 2:
                 raise
+            sleep(0.4 * (attempt + 1))
     raise RuntimeError("unreachable")
 
 
@@ -171,22 +172,28 @@ def fetch_cloud_dataset(asof: str, lookback_bars: int = 135) -> dict:
     if next_day is None or names is None:
         return {"is_trading_day": False, "asof": asof}
 
-    # 1. Indices (sh000300, sh000852)
+    # 1. Indices (sh000300, sh000852) via newfqkline (updates faster & more reliably than legacy fqkline)
+    since_long = (date.fromisoformat(asof) - timedelta(days=260)).isoformat()
     indices = {}
     for sym in ("sh000300", "sh000852"):
-        res = _fetch_tencent("fqkline", f"{sym},day,,{asof},160,qfq")["data"][sym]
+        res = _fetch_tencent("newfqkline", f"{sym},day,{since_long},{asof},160,qfq")["data"].get(sym, {})
         rows = res.get("day") or res.get("qfqday") or []
         s = pd.Series({r[0]: float(r[2]) for r in rows if r[0] <= asof}, dtype=float).sort_index()
         if asof not in s.index:
             raise RuntimeError(f"Index {sym} not updated to {asof} yet (latest={s.index[-1] if len(s) else None})")
         indices[sym] = s
 
-    # 2. 46 Pure-Equity ETFs (AlphaFlow-Switch-22)
+    # 2. 46 Pure-Equity ETFs (AlphaFlow-Switch-22) via newfqkline (with legacy fqkline fallback)
     etf_bars = {}
     def _fetch_etf(sym: str):
-        res = _fetch_tencent("fqkline", f"{sym},day,,{asof},150,qfq")["data"].get(sym, {})
-        rows = res.get("qfqday") or res.get("day") or []
-        df = _parse_tencent_bars([r for r in rows if r[0] <= asof], ["open", "close", "high", "low", "volume"], [0, 1, 2, 3, 4, 5])
+        res = _fetch_tencent("newfqkline", f"{sym},day,{since_long},{asof},160,qfq")["data"].get(sym, {})
+        rows = [r for r in (res.get("qfqday") or res.get("day") or []) if r[0] <= asof]
+        if not rows or rows[-1][0] != asof:
+            res_fb = _fetch_tencent("fqkline", f"{sym},day,,{asof},150,qfq")["data"].get(sym, {})
+            rows_fb = [r for r in (res_fb.get("qfqday") or res_fb.get("day") or []) if r[0] <= asof]
+            if rows_fb and (not rows or rows_fb[-1][0] > rows[-1][0]):
+                rows = rows_fb
+        df = _parse_tencent_bars(rows, ["open", "close", "high", "low", "volume"], [0, 1, 2, 3, 4, 5])
         return sym, df
 
     with ThreadPoolExecutor(max_workers=16) as ex:
